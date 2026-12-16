@@ -816,3 +816,57 @@ Merge a pull request: the site is deployed and no version, tag or release is cre
 ### Upstream
 
 Not for XRPWeb.
+
+## Part 15 — Faster and more reliable Bluetooth connection (XRPWeb 2.1.2)
+
+Needs testing with a real robot: it was ported from XRPWeb and checked only with mocks, build
+and the existing tests.
+
+### Problem
+
+Connecting over Bluetooth was slow, pressing STOP could drop the connection and force a
+reconnect, and reading a file from the robot's memory over Bluetooth took several seconds with
+no sign of progress.
+
+### Solution
+
+Port the Bluetooth overhaul of XRPWeb 2.1.2 ("BIG BLUETOOTH UPDATE"). The fork and XRPWeb share
+no commit history, so each file was ported from the difference between XRPWeb 2.1.0 and 2.1.2:
+
+- Faster connection: the robot's version, board id, free space and plugin list are read in one
+  step when connecting, and the plugin list is reused instead of being read again.
+- STOP over Bluetooth stops the program without rebooting the robot when the robot supports it;
+  when it does reboot, the "Connecting" spinner stays until the robot is back.
+- Reading a file from the robot's memory over Bluetooth uses a faster data channel (falling back
+  to the normal one if it fails) and shows a "Reading file..." spinner (English and Spanish).
+- Switching from USB to Bluetooth hands the robot over cleanly, and cancelling the switch
+  leaves the cable connection working.
+
+Not ported: version bumps, the XRPWeb Change Log, and the GPIO, servo and Blockly changes of the
+same release. `xrpwebBase` stays at 2.1.0 until those are in the fork too.
+
+### Files
+
+- `src/connections/bluetoothconnection.ts`, `connection.ts`, `usbconnection.ts`
+- `src/managers/commandstoxrpmgr.ts`, `connectionmgr.ts`, `pluginmgr.ts`
+- `src/components/navbar.tsx` (Bluetooth and spinner parts only)
+- `src/utils/i18n/locales/{en,es}/{en,es}.json` (`readingFile`)
+- Unit tests (with a fake connection): `src/managers/tests/commandstoxrpmgr.spec.ts`
+
+### How to test
+
+With a real XRP (Chrome or Edge), each step on USB and on Bluetooth:
+
+1. Connect, then disconnect: the status bar and the file tree follow, with no stuck spinner.
+2. Connect over Bluetooth and compare the time with the previous version.
+3. Run a program and press STOP while it runs: it stops, and the robot reconnects on its own
+   only if it rebooted.
+4. In Robot memory, open a file: over Bluetooth a "Reading file..." spinner appears and the file
+   opens.
+5. In My projects, press Run: the program is copied to the robot and runs.
+6. With USB connected, switch to Bluetooth, unplug the cable, and also cancel the switch once:
+   the cable connection keeps working after cancelling.
+
+### Upstream
+
+Taken from XRPWeb 2.1.2 (commits 67b8b9f, 9c4dbe6, be0d3cc, 09fb678, ec54369, d5802d8).

@@ -57,7 +57,12 @@ export default class PluginMgr {
     }
 
     // --- Public Methods ---
-    public async pluginCheck(): Promise<void> {
+    /**
+     * pluginCheck
+     * @param pluginsJson plugins.json text already read from the XRP (null =
+     *   there is none); when undefined it is read from the XRP here.
+     */
+    public async pluginCheck(pluginsJson?: string | null): Promise<void> {
         let hadChanges = false;
 
         // Check for RP2350 board special case
@@ -75,7 +80,7 @@ export default class PluginMgr {
         }
 
         // Load and process plugins from plugin.json
-        if (await this.loadPlugins()) {
+        if (await this.loadPlugins(pluginsJson)) {
             hadChanges = true;
         }
 
@@ -87,12 +92,19 @@ export default class PluginMgr {
     /**
      * Load plugins from plugin.json file
      */
-    private async loadPlugins(): Promise<boolean> {
+    private async loadPlugins(pluginsJson?: string | null): Promise<boolean> {
         try {
-            // Try to read plugin.json from the XRP device
-            const pluginContent = await this.cmdToXRPMgr.getFileContents('lib/plugins/plugins.json');
-            if (pluginContent && pluginContent.length > 0) {
-                const pluginText = new TextDecoder().decode(new Uint8Array(pluginContent));
+            let pluginText: string | null;
+            if (pluginsJson !== undefined) {
+                pluginText = pluginsJson; // already read (readConnectInfo)
+            } else {
+                // Try to read plugin.json from the XRP device
+                const pluginContent = await this.cmdToXRPMgr.getFileContents('lib/plugins/plugins.json');
+                pluginText = pluginContent && pluginContent.length > 0
+                    ? new TextDecoder().decode(new Uint8Array(pluginContent))
+                    : null;
+            }
+            if (pluginText) {
                 this.pluginConfig = JSON.parse(pluginText);
                 return await this.processPlugins();
             }

@@ -105,6 +105,59 @@ export class CommandToXRPMgr {
         this.BUSY = false;
     }
 
+    /**
+     * restoreBleTerminal - undo resetTerminal: put the Bluetooth REPL back on
+     * dupterm. Run over the cable when Switch to Bluetooth starts, before the
+     * cable comes out: once the Bluetooth REPL is detached nothing sent over
+     * Bluetooth reaches the REPL, so this can't be done from that side.
+     * The newer BLE code keeps its stream in ble.blerepl.stream; the older
+     * code doesn't, so a new stream is made on its uart.
+     */
+    async restoreBleTerminal() {
+        if (this.BUSY == true) {
+            return;
+        }
+        this.BUSY = true;
+
+        const cmd = "import os, sys\n" +
+            "m = sys.modules.get('ble.blerepl')\n" +
+            "if m:\n" +
+            "    s = getattr(m, 'stream', None)\n" +
+            "    if s is None and getattr(m, 'uart', None) is not None:\n" +
+            "        s = m.BLEUARTStream(m.uart)\n" +
+            "    if s is not None:\n" +
+            "        os.dupterm(s, 0)\n";
+
+        await this.connection?.writeUtilityCmdRaw(cmd, true, 1);
+
+        await this.connection?.getToNormal(3);
+        this.BUSY = false;
+    }
+
+    /**
+     * prepareBluetoothSwitch - get the robot ready to leave the cable, while
+     * the cable is still in (Switch to Bluetooth).
+     *
+     * 1. Put the Bluetooth REPL back (restoreBleTerminal).
+     * 2. Drop DTR on the USB port. MicroPython counts its USB serial as
+     *    connected while DTR is up, and nothing clears that when the cable is
+     *    pulled: the robot keeps running on battery and every print then waits
+     *    out the 500 ms USB timeout once the buffer is full (measured: ~0.5 s
+     *    per write, ~100 s to connect over Bluetooth). With DTR dropped first
+     *    it marks the serial disconnected and clears its buffer, so unplugging
+     *    leaves nothing stuck (tested on an RP2040 and an RP2350). The port
+     *    stays open, so the dialog still sees the cable until it is pulled.
+     */
+    async prepareBluetoothSwitch() {
+        await this.restoreBleTerminal();
+        await this.connection?.setDataTerminalReady(false);
+    }
+
+    /** cancelBluetoothSwitch - Switch to Bluetooth was cancelled: carry on over the cable. */
+    async cancelBluetoothSwitch() {
+        await this.connection?.setDataTerminalReady(true);
+    }
+
     async clearIsRunning() {
         if (this.BUSY == true) {
             return;
@@ -153,14 +206,9 @@ export class CommandToXRPMgr {
         return value / ((1024 * 64) / 14); //the voltage ADC is 64k (RP2040 ADC is 0-4095 but micropython adjusts it to 0 - 64K) And while the voltage is a max of 11V, the divider comes out close to 14V
     }
 
-    public async getVersionInfo(): Promise<(string | undefined)[]> {
-        if (this.BUSY == true) {
-            return [];
-        }
-        this.BUSY = true;
-        if (this.DEBUG_CONSOLE_ON) this.cmdLogger.debug('fcg: in getVersionInfo');
-
-        const cmd =
+    // Prints exactly 5 lines: MicroPython version, machine name, XRPLib
+    // version (or ERROR ...), unique id, and "CTRLC <n>". See parseVersionInfo.
+    private static readonly VERSION_INFO_CMD =
             'import os\n' +
             'import sys\n' +
             'import machine\n' +
@@ -179,13 +227,37 @@ export class CommandToXRPMgr {
             '            break\n' +
             'except:\n' +
             '    print("ERROR EX")\n' +
-            "print(''.join(['{:02x}'.format(b) for b in machine.unique_id()]));";
+            "print(''.join(['{:02x}'.format(b) for b in machine.unique_id()]))\n" +
+            // Ctrl-C over Bluetooth support (0 = older BLE code: STOP must reboot).
+            // sys.modules, not import: importing ble.blerepl would start BLE.
+            "print('CTRLC', getattr(sys.modules.get('ble.blerepl'), 'CTRL_C_STOP', 0))" + "\n";
 
-        const hiddenLines = await this.connection?.writeUtilityCmdRaw(cmd, true, 1);
+    public async getVersionInfo(): Promise<(string | undefined)[]> {
+        if (this.BUSY == true) {
+            return [];
+        }
+        this.BUSY = true;
+        if (this.DEBUG_CONSOLE_ON) this.cmdLogger.debug('fcg: in getVersionInfo');
+
+        const hiddenLines = await this.connection?.writeUtilityCmdRaw(CommandToXRPMgr.VERSION_INFO_CMD, true, 1);
 
         await this.connection?.getToNormal(3);
         this.BUSY = false;
         if (this.DEBUG_CONSOLE_ON) this.cmdLogger.debug('fcg: out of getVerionINfo');
+
+        return this.parseVersionInfo(hiddenLines);
+    }
+
+    /**
+     * parseVersionInfo - read VERSION_INFO_CMD's output (first line still
+     * starting with the raw REPL's "OK") and set the processor / NanoXRP /
+     * XRP-MicroPython flags and the Ctrl-C support version from it.
+     * @returns [MicroPython version, XRPLib version, unique id, machine name], or [] on error
+     */
+    private parseVersionInfo(hiddenLines: string[] | undefined): (string | undefined)[] {
+        const ctrlCLine = hiddenLines?.find((line) => line.includes('CTRLC '));
+        const ctrlCMatch = ctrlCLine ? /CTRLC (\d+)/.exec(ctrlCLine) : null;
+        this.connection?.setCtrlCStopVersion(ctrlCMatch ? Number(ctrlCMatch[1]) : undefined);
 
         if (hiddenLines != undefined && hiddenLines.length > 0) {
             if (hiddenLines[0].substring(2) != 'ERROR') {
@@ -296,7 +368,12 @@ export class CommandToXRPMgr {
         }
     }
 
-    async checkIfNeedUpdate():Promise<string | undefined> {
+    /**
+     * checkIfNeedUpdate - read the XRP's versions and flag any updates.
+     * @param versionLines VERSION_INFO_CMD output already read (by
+     *   readConnectInfo); when left out, it is read from the XRP here.
+     */
+    async checkIfNeedUpdate(versionLines?: string[]):Promise<string | undefined> {
         //This is only called when a new XRP is attached. Reset a few variables.
         this.XRPId = undefined;
         this.lastRun = undefined;
@@ -305,7 +382,7 @@ export class CommandToXRPMgr {
         this.connection?.setNanoXRP(false);
 
         //get version information from the XRP
-        const info = await this.getVersionInfo();
+        const info = versionLines ? this.parseVersionInfo(versionLines) : await this.getVersionInfo();
 
         if (info == undefined || info[0] == undefined || info[1] == undefined) {
             return this.XRPId; //this happens if the XRP is rebooting we are under BLE and no other way to stop it.
@@ -545,6 +622,112 @@ export class CommandToXRPMgr {
         return installedDrivers;
     }
 
+    // Walk the on-board filesystem and print it on one line. The format is
+    // tokens joined by '/', which can't appear in a file name:
+    //   F<name> = file, D<name> = directory (its contents follow),
+    //   empty token ('//') = end of that directory.
+    // e.g. "Fmain.py/Dlib/Fa.py/DXRPLib/Fb.py///Fz.py"
+    // os.ilistdir gives each entry's type, so there is no os.stat per entry
+    // (on an RP2040 the stats were ~90% of the time), and the output is
+    // ~35% smaller than the old "parent,index,type,name;" format.
+    // Keep it a single print: the older BLE REPL can drop a 200-byte chunk
+    // when output comes in many small writes.
+    private static readonly FS_TREE_CMD =
+        "import os,gc\n" +
+        "gc.collect()\n" +  //this is needed for the ble it seems like we run out of memory otherwise
+        "o=[]\n" +
+        "def w(p):\n" +
+        " for e in os.ilistdir(p):\n" +
+        "  n=e[0]\n" +
+        "  if e[1]==16384:\n" +
+        "   o.append('D'+n);w(p+'/'+n);o.append('')\n" +
+        "  else:o.append('F'+n)\n" +
+        "w('')\n" +
+        "print('/'.join(o))\n" +
+        "del o,w\n" +
+        // then the space used: block size, total blocks, free blocks
+        "a=os.statvfs('/')\n" +
+        "print(a[0],a[2],a[3])\n";
+
+    /**
+     * applyFsTree - build the folder tree and the storage numbers from
+     * FS_TREE_CMD's two output lines (first line still starting with "OK").
+     * @returns the tree as JSON (what EVENT_FILESYS sends)
+     */
+    private applyFsTree(lines: string[]): string {
+        this.changeToJSON(lines);
+        const szData = lines[1].split(' ');
+        this.calculateAvaiableSpace(parseInt(szData[0]), parseInt(szData[1]), parseInt(szData[2]));
+        return JSON.stringify(this.treeData);
+    }
+
+    /**
+     * readConnectInfo - everything a new connection needs from the XRP in one
+     * raw REPL command, instead of four (file tree, clear isrunning, version
+     * info, plugins.json): over Bluetooth each one costs a raw REPL round trip
+     * of ~0.7-1.2 s. Emits the file tree like getOnBoardFSTree, and leaves the
+     * XRP at the normal prompt with the banner shown in the shell.
+     * @returns the version-info lines (for checkIfNeedUpdate) and the
+     *   plugins.json text (null = no file, undefined = couldn't read it), or
+     *   undefined if the command failed (the caller then does the steps one by one)
+     */
+    async readConnectInfo(): Promise<{ versionLines: string[]; pluginsJson: string | null | undefined } | undefined> {
+        if (this.BUSY == true) {
+            return undefined;
+        }
+        this.BUSY = true;
+
+        const DONE = '###CONNECT INFO DONE###';
+        const body =
+            CommandToXRPMgr.FS_TREE_CMD +
+            // clear the "don't auto-run main" flag set by ##XRPSTOP## (see clearIsRunning)
+            "try:\n" +
+            "    with open('/lib/ble/isrunning', 'r+b') as file:\n" +
+            "        file.write(b'\\x00')\n" +
+            "except Exception:\n" +
+            "    pass\n" +
+            "print('VERSION')\n" +
+            CommandToXRPMgr.VERSION_INFO_CMD +
+            // plugins.json as one JSON string, so its newlines and any '>' can't
+            // be mistaken for REPL output
+            "try:\n" +
+            "    import json\n" +
+            "    with open('/lib/plugins/plugins.json') as f:\n" +
+            "        print('PLUGINS', json.dumps(f.read()))\n" +
+            "except OSError:\n" +
+            "    print('PLUGINS null')\n" +
+            "except Exception:\n" +
+            "    print('PLUGINS ERR')\n";
+        // The end marker is written in a finally, so an error part way still
+        // ends the read at once (instead of waiting for the idle timeout).
+        const cmd = "import sys\ntry:\n" +
+            body.split('\n').map((l) => (l.length > 0 ? '    ' + l : l)).join('\n') +
+            "finally:\n    sys.stdout.write('" + DONE + "')\n";
+
+        const lines = await this.connection?.writeUtilityCmdRaw(cmd, true, 1, DONE);
+
+        let result: { versionLines: string[]; pluginsJson: string | null | undefined } | undefined;
+        const v = lines ? lines.indexOf('VERSION') : -1;
+        if (lines && lines.length >= 2 && lines[0].startsWith('OK') && v >= 2 && v + 5 < lines.length) {
+            AppMgr.getInstance().emit(EventType.EVENT_FILESYS, this.applyFsTree(lines));
+            const plugins = lines.find((l) => l.startsWith('PLUGINS '))?.slice(8);
+            let pluginsJson: string | null | undefined = undefined;
+            try {
+                pluginsJson = plugins === 'null' ? null : plugins && plugins !== 'ERR' ? JSON.parse(plugins) : undefined;
+            } catch {
+                pluginsJson = undefined;
+            }
+            result = { versionLines: ['OK' + lines[v + 1], ...lines.slice(v + 2, v + 6)], pluginsJson };
+            // the command ended at the raw REPL prompt: straight to normal mode,
+            // showing the banner in the shell
+            await this.connection?.getToNormalFromRaw(0);
+        } else {
+            await this.connection?.getToNormal(3);
+        }
+        this.BUSY = false;
+        return result;
+    }
+
     async getOnBoardFSTree(notify: boolean = true) : Promise<string> {
         if (this.BUSY == true) {
             return "";
@@ -555,60 +738,24 @@ export class CommandToXRPMgr {
 
         //window.setPercent(1, "Fetching filesystem...");
 
-        const getFilesystemCmd =
-            "import os\n" +
-            //"import ujson\n" +
-            "import gc\n" +
-            "outstr = ''\n" +
-            "gc.collect()\n" +  //this is needed for the ble it seems like we run out of memory otherwise
-            "def walk(top, structure, dir):\n" +
-            "    global outstr\n" +
-            "    extend = \"\";\n" +
-            "    if top != \"\":\n" +
-            "        extend = extend + \"/\"\n" +
-
-            "    item_index = 0\n" +
-            "    structure[dir] = {}\n" +
-
-            "    for dirent in os.listdir(top):\n" +                        // Loop through and create structure of on-board FS
-            "        if(os.stat(top + extend + dirent)[0] == 32768):\n" +   // File
-            //"            print(str(count) + ',' + dir + ',' + str(item_index) + ',F,' + dirent)\n" +
-            "            outstr = outstr + dir + ',' + str(item_index) + ',F,' + dirent + ';'\n" +
-            //"            structure[dir][item_index] = {\"F\": dirent}\n" +
-            "            item_index = item_index + 1\n" +
-            "        elif(os.stat(top + extend + dirent)[0] == 16384):\n" + // Dir
-            //"            print(str(count) + ',' + dir + ',' + str(item_index) + ',D,' + dirent)\n" +
-            "            outstr = outstr + dir + ',' + str(item_index) + ',D,' + dirent + ';'\n" +
-            //"            structure[dir][item_index] = {\"D\": dirent}\n" +
-            "            item_index = item_index + 1\n" +
-            "            walk(top + extend + dirent, structure[dir], dirent)\n" +
-            "    return structure\n" +
-            "struct = {}\n" +
-            "walk(\"\", struct, \"\")\n" +
-            "print(outstr)\n";
-        //"print(walk(\"\", struct, \"\"))\n";
-        //"print(ujson.dumps(walk(\"\", struct, \"\")))\n";
-
-        const sizeCmd =
-            "a = os.statvfs('/')\n" +
-            "print(a[0], a[2], a[3])\n";
-
-
         //window.setPercent(25, "Fetching filesystem...");
-        const hiddenLines: string[] | undefined = await this.connection?.writeUtilityCmdRaw(getFilesystemCmd + sizeCmd, true, 1);
+        const hiddenLines: string[] | undefined = await this.connection?.writeUtilityCmdRaw(CommandToXRPMgr.FS_TREE_CMD, true, 1);
 
         if (hiddenLines != undefined && hiddenLines.length > 0) {
-            this.changeToJSON(hiddenLines);
-            const fsData = JSON.stringify(this.treeData);
-            const szData = hiddenLines[1].split(' ');
-            this.calculateAvaiableSpace(parseInt(szData[0]), parseInt(szData[1]), parseInt(szData[2]));
+            const fsData = this.applyFsTree(hiddenLines);
             if (notify) {
                 AppMgr.getInstance().emit(EventType.EVENT_FILESYS, fsData);
             } else {
-                await this.connection?.getToNormal(3);
+                // The read ended at the raw REPL's '>' prompt, so go straight to
+                // normal mode (skips getToRaw's extra Ctrl-C/Ctrl-A round trip)
+                await this.connection?.getToNormalFromRaw(3);
                 this.BUSY = false;
                 return fsData;
             }
+            await this.connection?.getToNormalFromRaw(3);
+            this.BUSY = false;
+            if (this.DEBUG_CONSOLE_ON) this.cmdLogger.debug("fcg: out of getOnBoardFSTree");
+            return "";
         }
 
         //window.setPercent(65, "Fetching filesystem...");
@@ -638,76 +785,45 @@ export class CommandToXRPMgr {
         AppMgr.getInstance().emit(EventType.EVENT_FILESYS_STORAGE, JSON.stringify(storageCapacity));
     }
 
-    private DIR_DATA: string[] = [];
-    //private DIR_STRUCT = {};
-    private DIR_INDEX:number = 0;
-
     // Initial tree structure
     treeData: FolderItem[] = [];
 
+    // Build treeData from the getOnBoardFSTree listing (see the format there).
+    // Each item's path is the directory that holds it ("/" at the top), as
+    // before; ids are the item's full path, so they are unique.
     changeToJSON(data: string[]) {
-        this.treeData = [
-            {
-                id: "root",
-                name: "/",
-                isReadOnly: false,
-                path: "/",
-                children: []
+        const root: FolderItem = {
+            id: "root",
+            name: "/",
+            isReadOnly: false,
+            path: "/",
+            children: []
+        };
+        this.treeData = [root];
+
+        const line = data[0].startsWith("OK") ? data[0].slice(2) : data[0];
+        if (line.length == 0) {
+            return; // empty filesystem
+        }
+
+        const stack: FolderItem[] = [root];
+        for (const tok of line.split('/')) {
+            const parent = stack[stack.length - 1];
+            if (tok.length == 0) {
+                if (stack.length > 1) stack.pop(); // end of a directory
+                continue;
             }
-        ];
-        data[0] = data[0].slice(2);
-        this.DIR_DATA = data[0].split(';');
-        this.DIR_INDEX = 0;
-        this.dirRoutine("", "", this.treeData[0].children);
-    }
-
-    dirRoutine(dir: string, curPath: string, tree:FolderItem[] | null) {
-        let dir_struct: FolderItem;
-        while (this.DIR_INDEX < (this.DIR_DATA!.length - 1)) {
-
-            const [path, index, type, name] = this.DIR_DATA![this.DIR_INDEX].split(',');
-            if (dir === path) {
-                this.DIR_INDEX++;
-                
-                let newPath = curPath;
-                if (curPath === "/"){
-                    newPath += path;
-                }
-                else{
-                    newPath +=  "/" + path;
-                }
-
-                if (type == 'F') {
-                    if( newPath + name != "/main.py"){  //TODO:if we want a setting to show /main.py then here is the location
-                        dir_struct={
-                            id: path+index,
-                            name: name,
-                            isReadOnly: false,
-                            path: newPath,
-                            children: null
-                        }
-                        tree?.push(dir_struct);  
-                    }                  
-                }
-                else {
-                    dir_struct={
-                        id: path+index,
-                        name: name,
-                        isReadOnly: false,
-                        path: newPath,
-                        children: []
-                    }
-                    tree?.push(dir_struct);
-                    this.dirRoutine(name, newPath, dir_struct.children);
-                   // dir_struct[dir] = { ...dir_struct[dir], ...this.dirRoutine(name) };
-                }
-
-            }
-            else {
-                break;
+            const name = tok.slice(1);
+            const dirPath = parent === root ? "/" : parent.path + (parent.path === "/" ? "" : "/") + parent.name;
+            const fullPath = (dirPath === "/" ? "" : dirPath) + "/" + name;
+            if (tok[0] == 'D') {
+                const dir: FolderItem = { id: fullPath, name: name, isReadOnly: false, path: dirPath, children: [] };
+                parent.children?.push(dir);
+                stack.push(dir);
+            } else if (fullPath != "/main.py") { //TODO:if we want a setting to show /main.py then here is the location
+                parent.children?.push({ id: fullPath, name: name, isReadOnly: false, path: dirPath, children: null });
             }
         }
-        return; //dir_struct;
     }
 
     async renameFile(oldPath: string, newName: string) {
@@ -964,6 +1080,23 @@ export class CommandToXRPMgr {
         }
         this.BUSY = true;
 
+        // Bluetooth with the newer BLE code: read over the data channel,
+        // 3-6x faster than over the REPL (see BluetoothConnection.readFileFast).
+        if (this.connection?.canReadFileFast()) {
+            let data: Uint8Array | null = null;
+            try {
+                data = await this.connection.readFileFast(filePath);
+            } catch (err) {
+                this.cmdLogger.warn('fast file read error: ' + err);
+            }
+            if (data) {
+                await this.connection.getToNormalFromRaw(3);
+                this.BUSY = false;
+                return Array.from(data);
+            }
+            this.cmdLogger.warn('fast file read failed, reading over the REPL: ' + filePath);
+        }
+
         let delayTime = 0;
         //if the connection is of type bluetooth and the processor is 2040, we need to add a delay to the read operation to not overload the CPU and buffers.
         if (this.PROCESSOR === 2040 && AppMgr.getInstance().getConnectionType() === ConnectionType.BLUETOOTH) {
@@ -1092,6 +1225,12 @@ export class CommandToXRPMgr {
            // "   with open(FILE_PATH, 'r+b') as file:\n" +
            // "      file.write(b'\\x00')\n" +
             "finally:\n" +
+            // Ctrl-C off for the clean-up: STOP sends Ctrl-C more than once (a
+            // program with busy timers can need several), and one landing here
+            // would cut resetbot short with the motors still running. The run's
+            // end turns the interrupt key back on.
+            "   import micropython\n" +
+            "   micropython.kbd_intr(-1)\n" +
             "   import gc\n" +
             "   gc.collect()\n" +
             "   if 'XRPLib.resetbot' in sys.modules:\n" +
@@ -1164,6 +1303,10 @@ export class CommandToXRPMgr {
     /**
      * stopProgram - stop program execution on the XRP because they pushed the STOP button
      */
+    isWaitingForReconnect(): boolean {
+        return this.connection?.isWaitingForReconnect() ?? false;
+    }
+
     stopProgram() {
         if (this.connection) {
             this.connection.prepareForStop();
