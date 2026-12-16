@@ -816,3 +816,47 @@ Merge a pull request: the site is deployed and no version, tag or release is cre
 ### Upstream
 
 Not for XRPWeb.
+
+## Part 15 — GPIO blocks and servo 3 and 4 fix from XRPWeb 2.1.2
+
+### Problem
+
+XRPWeb 2.1.2 added a GPIO driver and fixed the Python generated for servos 3 and 4: with the old
+code, servo 3 and 4 blocks used a variable (`servo3`, `servo4`) that was never created, so the
+program failed on the robot. The fork's base was 2.1.0.
+
+### Solution
+
+The small changes that do not depend on a robot were brought over:
+
+- GPIO driver (`GPIO` in the driver list): a block to set a header pin high or low and a block to
+  read it. Its text (block sentence, tooltips, and "Available" in the pin list) comes from the
+  language files in English and Spanish; the pin names are the hardware names of the board.
+- Each servo now gets its own setup line (`servo1` … `servo4`).
+
+Already in the fork, so not brought again: Spanish translation fixes, the per-language block
+sentences, the regional language codes (`es-ES`, `es-419`) and the language tests (from the fork's
+own contributions to XRPWeb). Blockly's pictures and sounds already work without internet (they are
+copied into the build and used from there), so upstream's change for them was not needed. The
+Bluetooth and connection changes of 2.1.2 are a separate change.
+
+### Files
+
+`public/drivers/gpio/` (`blocks.js`, `blocks.json`, `gpio.py`, `package.json`,
+`drivers-entry.json`), `public/drivers/drivers.json`, `src/components/blockly/xrp_blocks_python.js`,
+`src/utils/i18n/locales/{en,es}/blockly.json`. Unit tests: `gpio-driver.spec.ts` and
+`python-generator.spec.ts` in `src/components/blockly/`.
+
+### How to test
+
+1. Open the driver installer (Tools) with a robot connected: "GPIO" is in the list. Install it and
+   the GPIO blocks appear in the 3rd Party group, in the current language.
+2. Put "Set GPIO 12 to 1" and "Get GPIO 13" in a program and open the Python view: each pin has its
+   own `Pin(...)` line. Run it on the robot (needs a real robot; not tested here).
+3. Put a servo block with servo 3 or 4 (needs the matching servo option) and check the Python view
+   has `servo3 = Servo.get_default_servo(3)` before using it.
+
+### Upstream
+
+Brought from XRPWeb (commits `5c6f698` GPIO and `5228976` servo). The only fork change is moving
+the GPIO block text to the language files and listing the driver in the installer.

@@ -391,6 +391,14 @@
             "version": "1.1.0",
             "docUrl": "https://wiki.dfrobot.com/dfr0029-r/",
             "url": "drivers/digital_push_button_v3/package.json"
-          }
+        },
+        {
+            "friendlyName": "GPIO",
+            "name": "gpio.py",
+            "manufacturer": "XRP",
+            "version": "1.2.0",
+            "docUrl": "https://docs.sparkfun.com/SparkFun_XRP_Controller/hardware_overview/",
+            "url": "drivers/gpio/package.json"
+        }
     ]
 }

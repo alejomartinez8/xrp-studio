@@ -2,7 +2,7 @@ import * as Blockly from 'blockly/core';
 import 'blockly/blocks';
 import * as En from 'blockly/msg/en';
 import { pythonGenerator } from 'blockly/python';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import BlocklyConfigs from '@components/blockly/xrp_blockly_configs';
 import { EXAMPLES, exampleContent } from '@/utils/examples';
 
@@ -140,5 +140,33 @@ describe('Python generator', () => {
 
     it('generates the same Python for variables and functions', () => {
         expect(pythonForWorkspace(VARIABLES_AND_FUNCTIONS)).toMatchSnapshot();
+    });
+
+    it('sets up each servo with its own variable, also servos 3 and 4', () => {
+        const generate = pythonGenerator.forBlock['xrp_servo_deg'];
+        const code = [1, 2, 3, 4].map((servo) => {
+            const block = {
+                getFieldValue: () => String(servo),
+            } as unknown as Blockly.Block;
+            const stub = vi
+                .spyOn(pythonGenerator, 'valueToCode')
+                .mockReturnValue('90');
+            const line = generate(block, pythonGenerator) as string;
+            stub.mockRestore();
+            return line;
+        });
+        expect(code).toEqual([
+            'servo1.set_angle(90)\n',
+            'servo2.set_angle(90)\n',
+            'servo3.set_angle(90)\n',
+            'servo4.set_angle(90)\n',
+        ]);
+        const defs = (pythonGenerator as unknown as { definitions_: Record<string, string> })
+            .definitions_;
+        for (const servo of [1, 2, 3, 4]) {
+            expect(defs[`servo${servo}_setup`]).toBe(
+                `servo${servo} = Servo.get_default_servo(${servo})`,
+            );
+        }
     });
 });
