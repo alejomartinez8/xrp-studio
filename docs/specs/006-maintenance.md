@@ -863,8 +863,8 @@ the GPIO block text to the language files and listing the driver in the installe
 
 ## Part 16 — Faster and more reliable Bluetooth connection (XRPWeb 2.1.2)
 
-Needs testing with a real robot: it was ported from XRPWeb and checked only with mocks, build
-and the existing tests.
+Tested with a real XRP (RP2350, MicroPython 1.28.0) on USB and Bluetooth, with XRPLib 2026.10.1
+and 2026.12.1 on the robot (see "Robot libraries" below).
 
 ### Problem
 
@@ -897,9 +897,34 @@ same release (part 15). `xrpwebBase` is not changed here.
 - `src/utils/i18n/locales/{en,es}/{en,es}.json` (`readingFile`)
 - Unit tests (with a fake connection): `src/managers/tests/commandstoxrpmgr.spec.ts`
 
+### Robot libraries
+
+The faster Bluetooth needs XRPLib 2026.12.1 or later on the robot, whose Bluetooth code supports
+Ctrl-C and the data channel. When the robot is connected by USB the app offers that update. With
+an older XRPLib, Bluetooth still works but runs the old way:
+
+- Connecting: Ctrl-C is not answered, so the app reboots the robot to reach the prompt (about
+  20 s instead of about 5 s).
+- STOP reboots the robot and reconnects (about 20 s instead of about 2 s).
+- Files are read over the normal channel (a 7 KB file: about 5 s instead of about 2 s).
+- The robot's older Bluetooth code can send output out of order or drop part of it, so the
+  Robot memory tree may sometimes show wrong entries. This is fixed in the robot's code in
+  XRPLib 2026.12.1, not in the app.
+
+Measured with a real XRP (RP2350):
+
+| Over Bluetooth | XRPLib 2026.10.1 | XRPLib 2026.12.1 |
+|---|---|---|
+| Connect | about 22 s (once stuck on "Connecting") | about 4.5 s |
+| Robot memory tree | sometimes wrong | correct |
+| Open `board.py` (7 KB) | 5.2 s | 1.8 s |
+| Run and the USER button | the program did not react to USER once | works |
+| STOP | about 19 s (reboot) | about 2 s |
+
 ### How to test
 
-With a real XRP (Chrome or Edge), each step on USB and on Bluetooth:
+With a real XRP (Chrome or Edge), each step on USB and on Bluetooth. Update the robot to XRPLib
+2026.12.1 or later first (connect by USB and accept the update):
 
 1. Connect, then disconnect: the status bar and the file tree follow, with no stuck spinner.
 2. Connect over Bluetooth and compare the time with the previous version.
