@@ -1,5 +1,22 @@
 # What's new in XRP Studio
 
+## Version 0.4.0
+
+Faster Bluetooth, GPIO blocks and easier-to-read buttons.
+
+### Robot
+* Bluetooth connects in a few seconds, STOP stops the program without restarting the robot, and files open faster from the robot's memory, with a "Reading file..." sign. Update the robot's libraries when the app offers it (connect by USB) to get all of this.
+* Moving from USB to Bluetooth is smoother, and cancelling keeps the cable working.
+### Blocks
+* New GPIO blocks: turn a pin of the board on or off, and read it.
+* Servo 3 and 4 blocks work again on the robot.
+### Look
+* The text on the Run and Stop buttons and on the "Robot connected" sign is white and easy to read.
+* The menu icons can be seen in the light theme in every language.
+* The New File window has a light folder box in the light theme.
+### Under the hood
+* Releases are prepared by hand again, and the tests cover the new colours.
+
 ## Version 0.2.0
 
 A new look and an easier Python editor.
