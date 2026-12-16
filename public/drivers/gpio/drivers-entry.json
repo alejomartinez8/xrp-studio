@@ -1,0 +1,8 @@
+{
+  "friendlyName": "GPIO",
+  "name": "gpio.py",
+  "manufacturer": "XRP",
+  "version": "1.2.0",
+  "docUrl": "https://docs.sparkfun.com/SparkFun_XRP_Controller/hardware_overview/",
+  "url": "drivers/gpio/package.json"
+}
