@@ -46,6 +46,7 @@
     "usbConnection": "USB Connection",
     "bluetoothConnection": "Bluetooth Connection",
     "pair": "Pair",
+    "readingFile": "Reading file...",
     "saveToXRPTitle": "Saving file...",
     "connect": "Connect",
     "delete": "Delete",

@@ -44,7 +44,63 @@ export class BluetoothConnection extends Connection {
     private ble2Data: Uint8Array | null = null;
     private ble2DataResolveFunc: ((value: Uint8Array) => void) | null = null;
 
+    // Fast file read (readFileFast): the XRP sends the file as XPP packets on
+    // the data characteristic, and we ack them there. See readFileFast.
+    private static readonly XPP_FILE_DATA = 0x7e; // XRP -> browser: [run seq_lo seq_hi data...]
+    private static readonly XPP_FILE_ACK = 0x7f;  // browser -> XRP: [count_lo count_hi]
+    private static readonly FILE_WINDOW = 32;     // packets the XRP may send ahead of our ack
+    private static readonly FILE_CHUNK = 235;     // data bytes per packet: 244 B notification = 1 LL packet
+    // Reads the file and sends it (see readFileFast). Defined once per raw
+    // REPL session; __xf(path, run) then does a read. Sends the file as
+    // AA 55 7E len [run seq_lo seq_hi data] 55 AA, at most FILE_WINDOW packets
+    // ahead of the ack (AA 55 7F 02 cnt_lo cnt_hi 55 AA). If the ack doesn't
+    // move for 2 s it sends just the first unacked packet again (a lost
+    // packet or a lost ack: either way we answer with an ack); gives up after
+    // 3 tries without progress. Never resend a whole window: the originals
+    // are usually still queued in the XRP's BLE stack, and a second window on
+    // top of them can wedge the XRP's BLE until it is power-cycled. Prints
+    // FASTREAD once everything is acked, and puts the dashboard's data
+    // callback back.
+    private static readonly FILE_HELPER =
+        'def __xf(p,r):\n' +
+        ' import time,ble.blerepl as m\n' +
+        ' u=m.uart;A=[0]\n' +
+        ' def c(d):\n' +
+        '  if len(d)>5 and d[2]==' + BluetoothConnection.XPP_FILE_ACK + ':A[0]=d[4]|d[5]<<8\n' +
+        ' g=u._data_callback;u.set_data_callback(c);s=0;a=0;R=0;n=1\n' +
+        ' try:\n' +
+        "  with open(p,'rb') as f:\n" +
+        '   b=bytearray(' + (BluetoothConnection.FILE_CHUNK + 9) + ");v=memoryview(b);b[0:3]=b'\\xaaU~';b[4]=r\n" +
+        '   def S(i):\n' +
+        '    k=f.readinto(v[7:' + (BluetoothConnection.FILE_CHUNK + 7) + '])\n' +
+        "    if k:b[3]=k+3;b[5]=i&255;b[6]=i>>8;b[7+k:9+k]=b'U\\xaa';u.write_data(v[:k+9])\n" +
+        '    return k\n' +
+        '   t=time.ticks_ms()\n' +
+        '   while 1:\n' +
+        '    if A[0]>a:a=A[0];t=time.ticks_ms();R=0\n' +
+        '    if n and s-a<' + BluetoothConnection.FILE_WINDOW + ':\n' +
+        '     n=S(s)\n' +
+        '     if n:s+=1\n' +
+        '     continue\n' +
+        '    if a>=s:break\n' +
+        '    if time.ticks_diff(time.ticks_ms(),t)>2000:\n' +
+        "     R+=1\n     if R>3:raise OSError('no ack')\n" +
+        '     f.seek(a*' + BluetoothConnection.FILE_CHUNK + ');S(a);f.seek(s*' + BluetoothConnection.FILE_CHUNK + ');t=time.ticks_ms()\n' +
+        '    time.sleep_ms(1)\n' +
+        ' finally:u._data_callback=g\n' +
+        " print('FASTREAD',s,R)\n";
+    private fileHelperLoaded = false; // __xf is defined on the XRP (as far as we know)
+    private fileSink: ((packet: Uint8Array) => void) | null = null;
+    private fileRun = 0;
+
     private readonly BLE_STOP_MSG = '##XRPSTOP##';
+    // Ctrl-C stop: give up and send BLE_STOP_MSG after this long. Measured on
+    // XRP-8ae2d / XRP-cd040 (XRP-BLE-Device docs/ctrl-c-over-ble.md): most
+    // stops take ~0.2-0.5 s, busy timer programs up to ~4 s.
+    private readonly CTRL_C_TIMEOUT_MS = 5000;
+    private readonly CTRL_C_RESEND_MS = 300;
+    private rxTail: string = '';
+    private readonly rxDecoder = new TextDecoder();
     private reconnectSuccess: boolean = true;
     private readWorkerRunning: boolean = false;
     private lastConnectCancelled: boolean = false;
@@ -159,6 +215,9 @@ export class BluetoothConnection extends Connection {
                 const data = this.bleData;
                 this.bleData = null;
                 resolve(data);
+                // Don't also install a resolver: data arriving before the next
+                // call would be handed to this already-settled promise and lost.
+                return;
             }
             const timeoutId = setTimeout(() => {
                 this.bleDataResolveFunc = null; // Clear reference
@@ -183,6 +242,9 @@ export class BluetoothConnection extends Connection {
                 const data = this.ble2Data;
                 this.ble2Data = null;
                 resolve(data);
+                // Don't also install a resolver: data arriving before the next
+                // call would be handed to this already-settled promise and lost.
+                return;
             }
             const timeoutId = setTimeout(() => {
                 this.ble2DataResolveFunc = null; // Clear reference
@@ -469,6 +531,13 @@ export class BluetoothConnection extends Connection {
         this.reconnectSuccess = true;
         this.reconnectInProgress = false;
         this.connectionStates = ConnectionState.Busy;
+        // A new connect may be to a different XRP, or the same one with
+        // updated BLE code, so forget what the last one supported until
+        // getVersionInfo checks again (undefined = try Ctrl-C first). The
+        // reconnect after a ##XRPSTOP## reboot doesn't come through here and
+        // keeps the value: it's the same XRP.
+        this.ctrlCStopVersion = undefined;
+        this.fileHelperLoaded = false;
         this.detachGattDisconnectHandler(this.bleDevice);
         this.bleDevice = device;
         this.rememberPermittedDevice(undefined, device);
@@ -712,8 +781,221 @@ export class BluetoothConnection extends Connection {
         });
     }
 
+    /**
+     * queueDataWrite - write to the data characteristic in the same queue as
+     * the REPL writes (two GATT writes at once can fail with "GATT operation
+     * already in progress"). Resolves true once written.
+     */
+    private queueDataWrite(value: Uint8Array): Promise<boolean> {
+        const done = this.Queue.then(async () => {
+            try {
+                await this.bleDataWriter?.writeValue(value as BufferSource);
+                return true;
+            } catch (error) {
+                this.connLogger.debug('data write failed: ' + error);
+                return false;
+            }
+        });
+        this.Queue = done.then(() => undefined);
+        return done;
+    }
+
+    /**
+     * processXPPPacket - file-read packets go to readFileFast, the rest to the
+     * dashboard/joystick handlers.
+     */
+    protected processXPPPacket(packet: Uint8Array, tableMgr?: TableMgr): void {
+        if (packet[2] === BluetoothConnection.XPP_FILE_DATA) {
+            this.fileSink?.(packet);
+            return;
+        }
+        super.processXPPPacket(packet, tableMgr);
+    }
+
+    /**
+     * canReadFileFast - the XRP runs the BLE code with the data channel and
+     * Ctrl-C support (CTRL_C_STOP >= 1, which readFileFast's script relies on).
+     */
+    public canReadFileFast(): boolean {
+        return (
+            this.bleDataReader !== undefined &&
+            this.bleDataWriter !== undefined &&
+            (this.ctrlCStopVersion ?? 0) >= 1
+        );
+    }
+
+    /**
+     * readFileFast - read a file from the XRP over the data characteristic.
+     *
+     * Over the REPL, output goes out as indications, each waiting for its
+     * confirmation: ~3.9 KB/s at a 30 ms connection interval, ~1.9 KB/s at
+     * 60 ms. Notifications on the data characteristic don't wait, so several
+     * go out per connection event. Each packet is
+     *   AA 55 7E len [run seq_lo seq_hi data(<=235)] 55 AA
+     * (244 B, one link-layer packet). We ack with AA 55 7F 02 cnt_lo cnt_hi
+     * 55 AA (cnt = packets received in order) and the XRP keeps at most
+     * FILE_WINDOW packets unacked: an unthrottled burst can stall the XRP's
+     * BLE for good. Measured on RP2040 and RP2350 (XRP-BLE-Device
+     * tools/fileread): a 20.5 KB file in ~1.6 s instead of 6-11 s.
+     *
+     * Leaves the XRP at the raw REPL prompt. Returns null if it didn't work
+     * (the caller reads over the REPL instead).
+     */
+    public async readFileFast(filePath: string): Promise<Uint8Array | null> {
+        if (!this.canReadFileFast()) return null;
+        const C = BluetoothConnection;
+        const run = (this.fileRun = (this.fileRun % 255) + 1);
+
+        const pending = new Map<number, Uint8Array>();
+        const chunks: Uint8Array[] = [];
+        let inOrder = 0; // packets received in order
+        let acked = 0; // count in the last ack sent
+        let ackBusy = false;
+        let lastProgress = Date.now();
+
+        let reAck = false; // a resent packet: our last ack may not have arrived
+        const sendAck = () => {
+            if (ackBusy || (inOrder <= acked && !reAck)) return;
+            reAck = false;
+            ackBusy = true;
+            const prev = acked;
+            acked = inOrder;
+            const pkt = new Uint8Array([0xaa, 0x55, C.XPP_FILE_ACK, 2, acked & 0xff, acked >> 8, 0x55, 0xaa]);
+            this.queueDataWrite(pkt).then((ok) => {
+                if (!ok) acked = prev; // send it again
+                ackBusy = false;
+                sendAck();
+            });
+        };
+
+        this.fileSink = (p: Uint8Array) => {
+            if (p[3] < 3 || p[4] !== run) return; // a packet from an earlier read
+            const seq = p[5] | (p[6] << 8);
+            if (seq < inOrder) {
+                reAck = true;
+                sendAck();
+                return;
+            }
+            pending.set(seq, p.slice(7, 4 + p[3]));
+            while (pending.has(inOrder)) {
+                chunks.push(pending.get(inOrder)!);
+                pending.delete(inOrder);
+                inOrder++;
+            }
+            lastProgress = Date.now();
+            sendAck();
+        };
+
+        // The first read defines __xf in the raw REPL's globals; later reads
+        // only send the call (~30 B instead of ~550: script bytes cost ~1 ms
+        // each to send over BLE). After a soft reset the call fails with a
+        // NameError and we send the definition again.
+        const call = '__xf(' + JSON.stringify(filePath) + ',' + run + ')\n';
+        try {
+            let sent = this.fileHelperLoaded ? call : C.FILE_HELPER + call;
+            let lines = (await this.writeUtilityCmdRaw(sent, true, 1)) ?? [];
+            if (this.fileHelperLoaded && lines.join('\n').includes('NameError')) {
+                sent = C.FILE_HELPER + call;
+                lines = (await this.writeUtilityCmdRaw(sent, true, 1)) ?? [];
+            }
+            const m = /FASTREAD (\d+)/.exec(lines.join('\n'));
+            this.fileHelperLoaded = m !== null;
+            if (!m) {
+                this.connLogger.debug('readFileFast: no result: ' + lines.join('\n'));
+                return null;
+            }
+            const count = Number(m[1]);
+            // The REPL reply can overtake the last notifications.
+            while (inOrder < count && Date.now() - lastProgress < 2000) {
+                await new Promise((resolve) => setTimeout(resolve, 10));
+            }
+            if (inOrder < count) {
+                this.connLogger.debug(`readFileFast: got ${inOrder} of ${count} packets`);
+                return null;
+            }
+            let size = 0;
+            for (const c of chunks) size += c.length;
+            const data = new Uint8Array(size);
+            let off = 0;
+            for (const c of chunks) {
+                data.set(c, off);
+                off += c.length;
+            }
+            return data;
+        } finally {
+            this.fileSink = null;
+            // let the last ack finish before anything else writes
+            const t = Date.now();
+            while (ackBusy && Date.now() - t < 1000) {
+                await new Promise((resolve) => setTimeout(resolve, 5));
+            }
+        }
+    }
+
+    /**
+     * readData - also keep the last few hundred characters received, so
+     * stopWithCtrlC can watch for the REPL prompt without touching the
+     * startReaduntil/haltUntilRead state that goCommand is using at the same time.
+     */
+    protected readData(values: Uint8Array | undefined = undefined) {
+        if (values && values.length > 0) {
+            this.rxTail = (this.rxTail + this.rxDecoder.decode(values)).slice(-256);
+        }
+        super.readData(values);
+    }
+
+    /**
+     * stopWithCtrlC - stop a running program by sending Ctrl-C, like USB does.
+     * Needs Ctrl-C support in the XRP's BLE code (CTRL_C_STOP in blerepl.py).
+     * Keeps sending Ctrl-C until a REPL prompt shows up: a program whose timer
+     * callbacks keep the CPU busy can take a few tries (and up to ~4 s). The
+     * repeats can't cut the clean-up short: main.py's finally turns Ctrl-C off.
+     * @returns true if the XRP got back to a REPL prompt within CTRL_C_TIMEOUT_MS
+     */
+    private async stopWithCtrlC(): Promise<boolean> {
+        this.rxTail = '';
+        const start = Date.now();
+        while (
+            Date.now() - start < this.CTRL_C_TIMEOUT_MS &&
+            this.connectionStates === ConnectionState.Connected
+        ) {
+            // Ctrl-C alone: a '\r' first would also end an input() the program
+            // is waiting in, and the Ctrl-C would then land in its finally.
+            await this.writeToDevice('\x03');
+            const sent = Date.now();
+            while (Date.now() - sent < this.CTRL_C_RESEND_MS) {
+                // Friendly prompt, the raw REPL banner, or the raw REPL's
+                // end-of-command prompt ("\x04>"): the program is over.
+                if (
+                    this.rxTail.includes('>>> ') ||
+                    this.rxTail.includes('raw REPL; CTRL-B to exit') ||
+                    this.rxTail.includes('\x04>')
+                ) {
+                    this.connLogger.info(`BLE Ctrl-C stop took ${Date.now() - start} ms`);
+                    return true;
+                }
+                await new Promise((resolve) => setTimeout(resolve, 20));
+            }
+        }
+        this.connLogger.info('BLE Ctrl-C stop timed out');
+        return false;
+    }
+
     public async getToREPL(): Promise<boolean> {
         this.connLogger.info('BLE getToREPL');
+
+        // STOP pressed while a program runs: stop it with Ctrl-C straight away
+        // (no prompt check; we know a program is running). This must be set
+        // before the first await, so goCommand sees it and waits for us instead
+        // of sending its own Ctrl-Cs.
+        if (this.stopRequested() && this.reconnectSuccess && this.ctrlCStopVersion !== 0) {
+            this.stopInProgress = this.stopWithCtrlC();
+            if (await this.stopInProgress) {
+                return true;
+            }
+            return this.stopWithReboot();
+        }
+
         if (await this.checkPrompt()) {
             //this.connLogger.info("BLE getToREPL: checkPrompt succeeded");
             return true;
@@ -723,10 +1005,24 @@ export class BluetoothConnection extends Connection {
             //this.connLogger.info("BLE getToREPL: leaving nothing done");
             return false;
         }
-        // Need to send BLE_STOP_MSG, this causes the XRP to reboot so we need to wait for reconnect to complete.
-        // Return false so the caller does not treat the connection as finished (and dismiss the
-        // connecting spinner) until onConnected runs again after reconnect.
+
+        // Try Ctrl-C first unless we know this XRP's BLE code can't take it
+        // (0 = older firmware; undefined = not checked yet, so try).
+        if (this.ctrlCStopVersion !== 0 && (await this.stopWithCtrlC())) {
+            return true;
+        }
+
+        return this.stopWithReboot();
+    }
+
+    // Fallback: BLE_STOP_MSG, this causes the XRP to reboot so we need to wait for reconnect to complete.
+    // Return false so the caller does not treat the connection as finished (and dismiss the
+    // connecting spinner) until onConnected runs again after reconnect.
+    public isWaitingForReconnect(): boolean { return !this.reconnectSuccess; }
+
+    private async stopWithReboot(): Promise<boolean> {
         this.reconnectSuccess = false;
+        this.stopEndedInReboot = true;
         await this.writeToDevice(this.BLE_STOP_MSG);
         return false;
     }

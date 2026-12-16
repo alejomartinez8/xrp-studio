@@ -211,21 +211,30 @@ export default class ConnectionMgr {
                         EventType.EVENT_CONNECTION_STATUS,
                         ConnectionState.Connected.toString(),
                     );
-                    await this.cmdToXRPMgr.getOnBoardFSTree();
-                    await this.activeConnection.getToNormal();
+                    // One raw REPL command for the file tree, clearing isrunning,
+                    // the version info and plugins.json (each was its own round
+                    // trip, ~3 s over Bluetooth). It also shows the banner.
+                    const info = await this.cmdToXRPMgr.readConnectInfo();
+                    if (!info) {
+                        // fall back to the separate steps
+                        await this.cmdToXRPMgr.getOnBoardFSTree();
+                        await this.activeConnection.getToNormal(); // shows the banner in the shell
+                    }
                     if (connType == ConnectionType.USB) {
                         //if we connected via USB then we can release the BLE terminal
                         await this.cmdToXRPMgr.resetTerminal();
                     }
-                    await this.cmdToXRPMgr.clearIsRunning();
-                    this.xrpID = await this.cmdToXRPMgr.checkIfNeedUpdate();
+                    if (!info) {
+                        await this.cmdToXRPMgr.clearIsRunning();
+                    }
+                    this.xrpID = await this.cmdToXRPMgr.checkIfNeedUpdate(info?.versionLines);
                     if (await this.rejectUnwantedUsbXrp(connType)) {
                         return;
                     }
                     this.IDSet(connType);
 
                     // Check for plugins after connection is established
-                    await this.pluginMgr.pluginCheck();
+                    await this.pluginMgr.pluginCheck(info?.pluginsJson);
 
                     // After successufully connected to the bluetooth, hide the connecting dialog
                     AppMgr.getInstance().emit(

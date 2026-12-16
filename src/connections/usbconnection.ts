@@ -404,6 +404,19 @@ export class USBConnection extends Connection {
     }
 
     /**
+     * setDataTerminalReady - raise or drop DTR on the open port. With DTR down
+     * MicroPython treats its USB serial as disconnected (see
+     * CommandToXRPMgr.prepareBluetoothSwitch).
+     */
+    public async setDataTerminalReady(on: boolean): Promise<void> {
+        try {
+            await this.port?.setSignals({ dataTerminalReady: on });
+        } catch (error) {
+            this.connLogger.debug(error);
+        }
+    }
+
+    /**
      * disconnection - disconnect the USB session without hanging the UI.
      * Closing a Web Serial port can block indefinitely (reader still in read(),
      * or the Pico resetting on DTR). Always finish within a short timeout.
