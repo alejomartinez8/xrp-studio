@@ -183,6 +183,23 @@ html:not(.dark) .bg-curious-blue-700 {
     color: #333333;
 }
 
+/*
+ * Dialogs opened from the navbar sit inside it in the page, so they would inherit the steps
+ * redefined above (a dark grey box on a light dialog, for example). They get the palette's own
+ * values back; their headers use `bg-curious-blue-700` and match the rule above again.
+ */
+html:not(.dark) .bg-curious-blue-700 dialog {
+    --color-curious-blue-700: #1e1e1e;
+    --color-shark-100: #e8e8e8;
+    --color-shark-200: #dcdcdc;
+    --color-shark-300: #c8c8c8;
+    --color-matisse-100: #e8e8e8;
+    --color-matisse-400: #4b4b4b;
+    --color-matisse-500: #424242;
+    --color-matisse-800: #2c2c2c;
+    --color-mountain-mist-100: #e8e8e8;
+}
+
 /* The activity bar (the icon strip on the left) is dark grey in both variants. */
 html .flexlayout__border_left {
     background-color: var(--app-activity-bar);

@@ -1,6 +1,6 @@
 # 002 — Language and theme
 
-Language support (English by default, several languages) and a friendly look in light and dark. The first language added besides English was Spanish. Six parts: Spanish translation fixes, the friendly theme and block editor, theme switch fixes, plain Spanish for the blocks, the toolbox on tablets and phones, and how the initial language is chosen.
+Language support (English by default, several languages) and a friendly look in light and dark. The first language added besides English was Spanish. Nine parts: Spanish translation fixes, the friendly theme and block editor, theme switch fixes, plain Spanish for the blocks, the toolbox on tablets and phones, how the initial language is chosen, the VS Code colours, menu icons in the light theme, and white text on coloured buttons with a light New File dialog.
 
 
 ## Part 1 — Spanish translation fixes
@@ -541,3 +541,56 @@ grey in every language. The dark theme is not changed: the icons stay light.
 ### Upstream
 
 Fork only (colours).
+
+## Part 9 — White text on coloured buttons, light New File dialog
+
+### Problem
+
+The text of the green Run button, the red Stop button and the "Robot connected" pill (over USB
+and over Bluetooth) was dark grey instead of white, and hard to read on the coloured background.
+The active option of the "My projects | Robot memory" switch had the same fault in the light
+theme. The theme removes Tailwind's default colours so that only its own palettes exist, and that
+also removed white and black: the components ask for white text, got nothing, and fell back to the
+normal text colour.
+
+In the light theme the folder box of the New File dialog (File menu) was dark grey on the light
+dialog. The navbar redefines a few greys so its own text is dark on its light background, and the
+dialogs opened from it sit inside it in the page, so they inherited those greys.
+
+### Solution
+
+The theme defines white and black again. Every place that asks for white or black now gets it:
+the text on the Run and Stop buttons, the connected robot pill and the active switch option, and
+the white surfaces of a few dialogs in the light theme. Each of these already sets its own colour
+for the dark theme, so the dark theme only changes where white text was meant.
+
+Dialogs inside the navbar get the palette's own greys back, so the New File folder box is light
+grey again in the light theme. The dark theme does not change.
+
+![My projects switch with white text, light theme](images/002-white-text-light.png)
+![My projects switch with white text, dark theme](images/002-white-text-dark.png)
+![New File dialog, light theme](images/002-new-file-dialog-light.png)
+![New File dialog, dark theme](images/002-new-file-dialog-dark.png)
+
+### Files
+
+- Updated: `src/theme/vscode/tailwind.css` (white and black), `src/theme/vscode/app.css` (greys
+  inside navbar dialogs).
+- Tests: `e2e/white-text.spec.ts` (the active My projects option has white text in light and
+  dark), `e2e/navbar-dialogs.spec.ts` (the New File folder box is light grey in light and dark
+  grey in dark).
+
+### How to test
+
+1. In the light theme, look at the "My projects | Robot memory" switch above the folder tree: the
+   active option has white text on blue.
+2. Connect a robot by USB: the "Robot connected" pill and the Run button have white text. Run a
+   program: the Stop button has white text.
+3. Connect over Bluetooth and check the pill again. Repeat in the dark theme.
+4. In the light theme, open File > New File: the Destination Folder box is light grey. In the
+   dark theme it is dark.
+
+### Upstream
+
+Fork only (colours).
+
