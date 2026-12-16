@@ -1,6 +1,6 @@
 # 002 — Language and theme
 
-Language support (English by default, several languages) and a friendly look in light and dark. The first language added besides English was Spanish. Six parts: Spanish translation fixes, the friendly theme and block editor, theme switch fixes, plain Spanish for the blocks, the toolbox on tablets and phones, and how the initial language is chosen.
+Language support (English by default, several languages) and a friendly look in light and dark. The first language added besides English was Spanish. Nine parts: Spanish translation fixes, the friendly theme and block editor, theme switch fixes, plain Spanish for the blocks, the toolbox on tablets and phones, how the initial language is chosen, the VS Code colours, menu icons in the light theme, and white text on coloured buttons.
 
 
 ## Part 1 — Spanish translation fixes
@@ -541,3 +541,43 @@ grey in every language. The dark theme is not changed: the icons stay light.
 ### Upstream
 
 Fork only (colours).
+
+## Part 9 — White text on coloured buttons
+
+### Problem
+
+The text of the green Run button, the red Stop button and the "Robot connected" pill (over USB
+and over Bluetooth) was dark grey instead of white, and hard to read on the coloured background.
+The active option of the "My projects | Robot memory" switch had the same fault in the light
+theme. The theme removes Tailwind's default colours so that only its own palettes exist, and that
+also removed white and black: the components ask for white text, got nothing, and fell back to the
+normal text colour.
+
+### Solution
+
+The theme defines white and black again. Every place that asks for white or black now gets it:
+the text on the Run and Stop buttons, the connected robot pill and the active switch option, and
+the white surfaces of a few dialogs in the light theme. Each of these already sets its own colour
+for the dark theme, so the dark theme only changes where white text was meant.
+
+![My projects switch with white text, light theme](images/002-white-text-light.png)
+![My projects switch with white text, dark theme](images/002-white-text-dark.png)
+
+### Files
+
+- Updated: `src/theme/vscode/tailwind.css` (white and black).
+- Tests: `e2e/white-text.spec.ts` (the active My projects option has white text in light and
+  dark).
+
+### How to test
+
+1. In the light theme, look at the "My projects | Robot memory" switch above the folder tree: the
+   active option has white text on blue.
+2. Connect a robot by USB: the "Robot connected" pill and the Run button have white text. Run a
+   program: the Stop button has white text.
+3. Connect over Bluetooth and check the pill again. Repeat in the dark theme.
+
+### Upstream
+
+Fork only (colours).
+

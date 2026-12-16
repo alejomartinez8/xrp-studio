@@ -17,13 +17,17 @@
  * Rounded corners are 6px; `rounded-full` stays round.
  *
  * `--color-*: initial` drops Tailwind's default palette, as the Tailwind 3 config did by replacing
- * `theme.colors`: only these palettes and the ones Flowbite adds (gray, red, blue, ...) exist, so
- * `bg-white` or `text-black` still produce no style. Tailwind writes every value as a variable on
+ * `theme.colors`: only these palettes, white and black, and the ones Flowbite adds (gray, red,
+ * blue, ...) exist. White and black are kept because the components use them for text on coloured
+ * buttons (Run, Stop, the connected robot) and for light surfaces. Tailwind writes every value as a variable on
  * `:root` and the utilities read the variable, so a later theme can restyle the app at run time by
  * setting the same variables under a selector (for example `[data-theme="dracula"]`).
  */
 @theme {
     --color-*: initial;
+
+    --color-white: #ffffff;
+    --color-black: #000000;
 
     --color-shark-50: #f3f3f3;
     --color-shark-100: #e8e8e8;
